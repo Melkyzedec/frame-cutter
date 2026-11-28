@@ -206,6 +206,70 @@ def require_ffmpeg() -> tuple[str, str]:
     raise FrameCutterError(VIDEO_COMPONENT_MISSING)
 
 
+def _create_kill_job(process_handle: int) -> Callable[[], None] | None:
+    """Attach a process to a new Windows job that kills its members when closed; None if refused."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class BasicLimits(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class ExtendedLimits(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", BasicLimits), ("IoInfo", ctypes.c_uint64 * 6),
+                ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        # No security attributes: children cannot inherit the handle and keep the job open.
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        limits = ExtendedLimits()
+        limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        # 9: JobObjectExtendedLimitInformation.
+        if (kernel32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+                and kernel32.AssignProcessToJobObject(job, process_handle)):
+            return lambda: kernel32.CloseHandle(job)
+        kernel32.CloseHandle(job)
+    except (ImportError, OSError, AttributeError, TypeError, ValueError):
+        pass
+    return None
+
+
+@contextmanager
+def kill_on_close_job(process: subprocess.Popen) -> Iterator[None]:
+    """On Windows, leave no child process behind, even if the application itself is stopped.
+
+    Windows closes the job handle when this process ends, which kills the attached process and
+    everything it started. If the job is refused, the work goes on with the usual process kill.
+    """
+    handle = getattr(process, "_handle", None) if os.name == "nt" else None
+    close = _create_kill_job(int(handle)) if isinstance(handle, int) else None
+    try:
+        yield
+    finally:
+        if close is not None:
+            close()
+
+
 @contextmanager
 def _video_process(
     command: list[str], cancel_event: threading.Event | None, *, binary_output: bool = False,
@@ -215,7 +279,7 @@ def _video_process(
         text=not binary_output, encoding=None if binary_output else "utf-8",
         errors=None if binary_output else "replace", bufsize=-1 if binary_output else 1,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    ) as process:
+    ) as process, kill_on_close_job(process):
         finished = threading.Event()
         watcher = None
         if cancel_event is not None:

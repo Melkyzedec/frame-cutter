@@ -1,2 +1,4 @@
+# Fichiers texte enregistrés et extraits avec des fins de ligne LF.
+* text=auto eol=lf
 # Les lanceurs Windows gardent des fins de ligne Windows à chaque extraction.
 *.bat text eol=crlf
