@@ -25,7 +25,9 @@ from typing import BinaryIO
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, build_opener
 from uuid import uuid4
 
-from frame_engine import APP_DIR, FrameCutterError, OperationCancelled, find_executable, require_ffmpeg
+from frame_engine import (
+    APP_DIR, FrameCutterError, OperationCancelled, find_executable, kill_on_close_job, require_ffmpeg,
+)
 
 
 IMPORT_TOOLS = APP_DIR / "tools" / "link-import"
@@ -44,6 +46,9 @@ IMPORT_FOLDER = re.compile(r"frame-cutter-v2-[0-9a-f]{32}")
 IMPORT_MARKER = ".frame-cutter-import"
 IMPORT_MARKER_CONTENT = b"Frame Cutter temporary import v2\n"
 _active_imports: dict[Path, BinaryIO] = {}
+# Short waits for files briefly held by another program (antivirus, indexer).
+LOCK_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4, 0.8)
+_network_local = threading.local()
 NETWORK_FAILURE = "Connexion impossible ou interrompue. Vérifiez votre accès Internet puis réessayez."
 ADVANCED_SETUP = "Suivez la section « Import depuis un lien (avancé) » du mode d’emploi, puis relancez Frame Cutter."
 NODE_MISSING = ("L’import YouTube nécessite Node.js 22 ou plus récent. Installez-le depuis https://nodejs.org "
@@ -105,12 +110,58 @@ def _regular_temp_folder(folder: Path) -> bool:
         return False
 
 
+def _remove_entry(entry: os.DirEntry) -> None:
+    info = entry.stat(follow_symlinks=False)
+    if not stat.S_ISDIR(info.st_mode):
+        os.unlink(entry.path)
+    elif getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        # A junction: remove the link itself, never what it points to.
+        os.rmdir(entry.path)
+    else:
+        shutil.rmtree(entry.path)
+
+
+def _delete_import_folder(folder: Path) -> None:
+    """Delete an import folder, its marker last: a locked folder stays recognisable at the next start."""
+    for delay in (*LOCK_RETRY_DELAYS[:3], None):
+        locked = False
+        try:
+            with os.scandir(folder) as entries:
+                others = [entry for entry in entries if entry.name != IMPORT_MARKER]
+        except OSError:
+            return
+        for entry in others:
+            try:
+                _remove_entry(entry)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                locked = True
+        if not locked:
+            break
+        if delay is None:
+            return
+        time.sleep(delay)
+    marker = folder / IMPORT_MARKER
+    try:
+        marker.unlink(missing_ok=True)
+    except OSError:
+        return
+    try:
+        folder.rmdir()
+    except OSError:
+        try:
+            marker.write_bytes(IMPORT_MARKER_CONTENT)
+        except OSError:
+            pass
+
+
 def remove_import_folder(folder: Path) -> None:
     marker = _active_imports.pop(folder, None)
     if marker is not None:
         marker.close()
         if _regular_temp_folder(folder):
-            shutil.rmtree(folder, ignore_errors=True)
+            _delete_import_folder(folder)
 
 
 def clean_abandoned_imports() -> None:
@@ -128,7 +179,7 @@ def clean_abandoned_imports() -> None:
                     _lock_marker(marker)
                     abandoned = marker.read(len(IMPORT_MARKER_CONTENT)) == IMPORT_MARKER_CONTENT
                 if abandoned and _regular_temp_folder(folder):
-                    shutil.rmtree(folder, ignore_errors=True)
+                    _delete_import_folder(folder)
             except OSError:
                 continue
     except OSError:
@@ -231,8 +282,11 @@ def _connect_public(address: tuple[str, int], timeout: float | None = None,
             connection.settimeout(remaining)
             if source_address is not None:
                 connection.bind(source_address)
+            _watch_socket(connection)
             # Connect to the checked address. HTTPSConnection keeps the original name for TLS.
             connection.connect(destination)
+            # TLS moves the descriptor to a new object: a duplicate still reaches it during the handshake.
+            _watch_socket(connection, duplicate=True)
             return connection
         except OSError as exc:
             last_error = exc
@@ -242,10 +296,90 @@ def _connect_public(address: tuple[str, int], timeout: float | None = None,
     raise FrameCutterError("Ce lien ne mène pas à un serveur public. Ouvrez la vidéo comme fichier local.")
 
 
+class _NetworkWatch:
+    """Cut the sockets of one direct download as soon as it is cancelled or too late.
+
+    A blocked open() or read() cannot check anything itself, so a thread closes its socket.
+    """
+
+    def __init__(self, cancel: threading.Event, deadline: float) -> None:
+        self._cancel = cancel
+        self._deadline = deadline
+        self._sockets: list[socket.socket] = []
+        self._duplicates: list[socket.socket] = []
+        self._lock = threading.Lock()
+        self._finished = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def __enter__(self) -> "_NetworkWatch":
+        self._thread.start()
+        _network_local.watch = self
+        return self
+
+    def __exit__(self, *_args) -> None:
+        _network_local.watch = None
+        self._finished.set()
+        self._thread.join()
+        for duplicate in self._duplicates:
+            duplicate.close()
+
+    def track(self, connection: socket.socket, duplicate: bool = False) -> None:
+        if duplicate:
+            try:
+                connection = connection.dup()
+            except OSError:
+                return
+        with self._lock:
+            self._sockets.append(connection)
+            if duplicate:
+                self._duplicates.append(connection)
+
+    def _run(self) -> None:
+        while not self._finished.wait(0.05):
+            if self._cancel.is_set() or time.monotonic() >= self._deadline:
+                # Repeated on each turn: a later step of the connection may add a socket.
+                with self._lock:
+                    for connection in self._sockets:
+                        self._cut(connection)
+
+    @staticmethod
+    def _cut(connection: socket.socket) -> None:
+        try:
+            connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            # close() is postponed while a response reads from the socket; closing the descriptor is not.
+            if connection.fileno() != -1:
+                socket.close(connection.detach())
+        except OSError:
+            pass
+
+
+def _watch_socket(connection: socket.socket, duplicate: bool = False) -> None:
+    watch = getattr(_network_local, "watch", None)
+    if watch is not None:
+        watch.track(connection, duplicate)
+
+
 class _PublicHttpsConnection(HTTPSConnection):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._create_connection = _connect_public
+
+    def connect(self):
+        self.sock = self._create_connection(
+            (self.host, self.port), self.timeout, self.source_address,
+        )
+        if self._tunnel_host:
+            self._tunnel()
+        server_hostname = self._tunnel_host or self.host
+        # Register the exact SSLSocket before the TLS handshake so Windows Winsock unblocks immediately on cancel.
+        self.sock = self._context.wrap_socket(
+            self.sock, server_hostname=server_hostname, do_handshake_on_connect=False,
+        )
+        _watch_socket(self.sock)
+        self.sock.do_handshake()
 
 
 class _PublicHttpsHandler(HTTPSHandler):
@@ -286,6 +420,16 @@ def _video_extension(header: bytes) -> str:
 
 
 def _download_direct(url: str, folder: Path, cancel: threading.Event, deadline: float) -> Path:
+    try:
+        with _NetworkWatch(cancel, deadline):
+            return _stream_direct(url, folder, cancel, deadline)
+    except Exception:
+        # A socket cut by the watcher fails in various ways: report the cancellation or the deadline.
+        _check_interrupt(cancel, deadline)
+        raise
+
+
+def _stream_direct(url: str, folder: Path, cancel: threading.Event, deadline: float) -> Path:
     with build_opener(ProxyHandler({}), _PublicHttpsHandler(), _HttpsRedirect()).open(
         url, timeout=NETWORK_TIMEOUT,
     ) as response:
@@ -307,6 +451,8 @@ def _download_direct(url: str, folder: Path, cancel: threading.Event, deadline: 
                 _check_interrupt(cancel, deadline)
                 _check_download_budget(folder, output.tell(), len(block))
                 output.write(block)
+            # A cut connection can look like a normal end of file.
+            _check_interrupt(cancel, deadline)
             if expected is not None and output.tell() != expected:
                 raise FrameCutterError("Le téléchargement est incomplet. Réessayez.")
     return path
@@ -473,7 +619,7 @@ def _download_platform(
         command += ["-f", "bv+ba/b/bv"] if preserve_audio else ["-f", "b[ext=mp4]/bv[ext=mp4]"]
     with subprocess.Popen(command + ["--", link.url], cwd=folder, env=env, creationflags=NO_WINDOW,
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          text=True, encoding="utf-8", errors="replace") as process:
+                          text=True, encoding="utf-8", errors="replace") as process, kill_on_close_job(process):
         try:
             while True:
                 _check_interrupt(cancel, deadline)
@@ -550,6 +696,32 @@ def download_video(
     return path
 
 
+def _publish_copy(staging: Path, target: Path, cancel: threading.Event, deadline: float) -> None:
+    """Give the finished copy its final name without ever replacing an existing file."""
+    if os.name != "nt":
+        os.link(staging, target)
+        staging.unlink()
+        return
+    for delay in (*LOCK_RETRY_DELAYS, None):
+        try:
+            staging.rename(target)
+            return
+        except PermissionError:
+            # An antivirus may hold the file that was just written.
+            if delay is None:
+                raise
+            time.sleep(delay)
+            _check_interrupt(cancel, deadline)
+
+
+def _discard_staging(staging: Path) -> None:
+    try:
+        staging.unlink(missing_ok=True)
+    except OSError:
+        # The original error matters more than a partial file that is still locked.
+        pass
+
+
 def save_video_copy(source: Path, destination: Path, cancel: threading.Event) -> Path:
     """Write a durable copy of a validated video without exposing partial files."""
     deadline = time.monotonic() + IMPORT_TIMEOUT
@@ -608,24 +780,20 @@ def save_video_copy(source: Path, destination: Path, cancel: threading.Event) ->
             suffix = "" if number == 0 else f" ({number + 1})"
             target = destination / f"{source.stem}{suffix}{source.suffix}"
             try:
-                if os.name == "nt":
-                    staging.rename(target)
-                else:
-                    os.link(staging, target)
-                    staging.unlink()
+                _publish_copy(staging, target, cancel, deadline)
             except FileExistsError:
                 continue
             staging = None
             return target
         raise FrameCutterError("Impossible de trouver un nom de fichier disponible dans ce dossier.")
     except OperationCancelled:
-        staging.unlink(missing_ok=True)
+        _discard_staging(staging)
         raise
     except FrameCutterError:
-        staging.unlink(missing_ok=True)
+        _discard_staging(staging)
         raise
     except OSError as exc:
-        staging.unlink(missing_ok=True)
+        _discard_staging(staging)
         if exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112:
             raise FrameCutterError("Espace disque insuffisant pour enregistrer la vidéo.") from None
         raise FrameCutterError("Impossible de copier la vidéo dans le dossier choisi.") from None
