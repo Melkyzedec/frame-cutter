@@ -190,7 +190,7 @@ def _https_url(text: str) -> SplitResult:
     try:
         url = urlsplit(text)
         if (url.scheme == "https" and url.hostname and url.username is None and url.password is None
-                and url.port != 0 and not any(char.isspace() or ord(char) < 32 for char in text)
+                and url.port != 0 and not any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in text)
                 and "\\" not in text):
             return url
     except ValueError:
