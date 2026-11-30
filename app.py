@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import os
@@ -657,14 +658,16 @@ class FrameCutterApp:
                     break
                 if kind == "probe_ok":
                     path, info = self.video_path, payload
-                    assert path is not None and isinstance(info, VideoInfo)
+                    if path is None or not isinstance(info, VideoInfo):
+                        raise RuntimeError("Événement probe_ok invalide.")
                     if self._import_folder is not None and not path.resolve().is_relative_to(
                         self._import_folder
                     ):
                         self._discard_import()
                     self._set_source(path, info)
                 elif kind == "import_ok":
-                    assert isinstance(payload, ImportedSource)
+                    if not isinstance(payload, ImportedSource):
+                        raise RuntimeError("Événement import_ok invalide.")
                     if self.cancel_event.is_set():
                         remove_import_folder(payload.folder)
                         self.status.set("Import annulé.")
@@ -675,7 +678,8 @@ class FrameCutterApp:
                     self._hide_gallery()
                     self._set_source(payload.path, payload.info, payload.is_excerpt)
                 elif kind == "saved":
-                    assert isinstance(payload, Path)
+                    if not isinstance(payload, Path):
+                        raise RuntimeError("Événement saved invalide.")
                     self.progress.configure(value=100)
                     # Names only: the full path of the user's folders never reaches the status bar.
                     folder = _short_name(payload.parent.name) if payload.parent.name else "choisi"
@@ -685,8 +689,11 @@ class FrameCutterApp:
                     )
                     self._set_busy_controls(False)
                 elif kind == "done":
+                    if not isinstance(payload, tuple) or len(payload) != 2:
+                        raise RuntimeError("Événement done invalide.")
                     result, count = payload
-                    assert isinstance(result, Path)
+                    if not isinstance(result, Path):
+                        raise RuntimeError("Résultat d’extraction invalide.")
                     self.result_dir = result
                     self._just_exported = True
                     self.progress.configure(value=100)
@@ -694,7 +701,8 @@ class FrameCutterApp:
                     self._set_busy_controls(False)
                     self._show_gallery(reveal=False)
                 elif kind == "error":
-                    assert isinstance(payload, FrameCutterError)
+                    if not isinstance(payload, FrameCutterError):
+                        raise RuntimeError("Événement error invalide.")
                     if payload.output_dir is not None:
                         self.result_dir = payload.output_dir
                     if self.video_info is None:
@@ -791,7 +799,10 @@ class FrameCutterApp:
             )
             return
         try:
-            subprocess.Popen([_resolve_explorer_executable(), str(result_dir.resolve())])
+            # Fixed executable plus one path argument; shell execution is disabled.
+            subprocess.Popen(  # noqa: S603
+                [_resolve_explorer_executable(), str(result_dir.resolve())], shell=False
+            )
         except OSError:
             messagebox.showerror(
                 APP_NAME,
@@ -825,12 +836,10 @@ def startup_problem(version_info: tuple[int, ...] | None = None,
 def _show_startup_error(message: str) -> None:
     """Show a startup problem in a window when possible, and always in the console."""
     if sys.stderr is not None:
-        try:
+        with contextlib.suppress(OSError, ValueError):
             print(f"{APP_NAME} : {message}", file=sys.stderr)
-        except (OSError, ValueError):
-            pass
     if tk is not None:
-        try:
+        with contextlib.suppress(Exception):  # UI shutdown fallback must never mask the console message.
             root = tk.Tk()
             root.withdraw()
             try:
@@ -838,15 +847,11 @@ def _show_startup_error(message: str) -> None:
             finally:
                 root.destroy()
             return
-        except Exception:  # noqa: BLE001 - the console message above is the fallback.
-            pass
     if os.name == "nt":
-        try:
+        with contextlib.suppress(Exception):  # Native shutdown fallback must never escape.
             import ctypes
 
             ctypes.windll.user32.MessageBoxW(None, message, APP_NAME, 0x10)
-        except Exception:  # noqa: BLE001
-            pass
 
 
 def main() -> int:

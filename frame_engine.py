@@ -274,11 +274,12 @@ def kill_on_close_job(process: subprocess.Popen) -> Iterator[None]:
 def _video_process(
     command: list[str], cancel_event: threading.Event | None, *, binary_output: bool = False,
 ) -> Iterator[subprocess.Popen]:
-    with subprocess.Popen(
+    # The command is an internally assembled argument list; shell execution is disabled.
+    with subprocess.Popen(  # noqa: S603
         command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=not binary_output, encoding=None if binary_output else "utf-8",
         errors=None if binary_output else "replace", bufsize=-1 if binary_output else 1,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), shell=False,
     ) as process, kill_on_close_job(process):
         finished = threading.Event()
         watcher = None
@@ -461,7 +462,7 @@ def validate_portions(duration: float, portions: Sequence[tuple[float, float]]) 
     if not portions:
         raise FrameCutterError("Ajoutez au moins un passage à extraire.")
     ordered = tuple(sorted(validate_portion(duration, start, end) for start, end in portions))
-    for (_, previous_end), (start, _) in zip(ordered, ordered[1:]):
+    for (_, previous_end), (start, _) in zip(ordered, ordered[1:], strict=False):
         if start < previous_end:
             raise FrameCutterError("Ce passage chevauche un passage déjà ajouté. Ajustez les bornes.")
     return ordered
@@ -538,7 +539,9 @@ def extract_frames(
         try:
             next_frame = _extract_portion(
                 ffmpeg, source, output_dir, fps, extension, duration, start, end, next_frame,
-                lambda seconds: progress(min(99.0, (elapsed + seconds) / total_duration * 100)),
+                lambda seconds, base=elapsed: progress(
+                    min(99.0, (base + seconds) / total_duration * 100)
+                ),
                 cancel_event, interval_seconds=interval_seconds,
             )
         except OperationCancelled:
@@ -601,7 +604,8 @@ def _extract_portion(
     try:
         with _video_process(command, cancel_event) as process:
             def drain_stderr() -> None:
-                assert process.stderr is not None
+                if process.stderr is None:
+                    return
                 for line in process.stderr:
                     stderr_lines.append(line.rstrip())
 
@@ -609,7 +613,8 @@ def _extract_portion(
             stderr_thread.start()
             current: dict[str, str] = {}
             frame_count = 0
-            assert process.stdout is not None
+            if process.stdout is None:
+                raise FrameCutterError("Flux ffmpeg indisponible.")
             for line in process.stdout:
                 key, sep, value = line.strip().partition("=")
                 if not sep:
