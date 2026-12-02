@@ -21,6 +21,7 @@ from unittest.mock import patch
 import video_import
 from frame_engine import (
     FrameCutterError,
+    _ExportBudget,
     _available_output_dir,
     _extract_portion,
     extract_frames,
@@ -28,6 +29,7 @@ from frame_engine import (
     read_preview_frame,
     require_ffmpeg,
 )
+from safe_files import Directory
 from video_import import (
     IMPORT_MARKER,
     IMPORT_MARKER_CONTENT,
@@ -355,10 +357,13 @@ class InputGuardTests(unittest.TestCase):
 
 
 @contextmanager
-def _fake_ffmpeg(lines, return_code=0):
+def _fake_ffmpeg(lines, images, return_code=0):
     class Process:
-        stdout = iter(lines)
-        stderr = iter(())
+        stdout = BytesIO(b"--ffmpeg\r\n" + b"".join(
+            b"Content-type: image/jpeg\r\nContent-length: 4\r\n\r\n"
+            b"\xff\xd8\xff\xd9\r\n--ffmpeg\r\n" for _ in range(images)
+        ))
+        stderr = BytesIO("".join(lines).encode("utf-8"))
 
         def wait(self):
             return return_code
@@ -374,10 +379,12 @@ class EngineEdgeTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
-    def run_portion(self, lines, output_dir):
-        with patch("frame_engine._video_process", side_effect=lambda *_a, **_k: _fake_ffmpeg(lines)):
+    def run_portion(self, lines, output_dir, images=0):
+        with Directory.open(output_dir, writable=True) as destination, destination.private_child() as workspace, \
+                patch("frame_engine._video_process", side_effect=lambda *_a, **_k: _fake_ffmpeg(lines, images)):
             return _extract_portion("ffmpeg", self.root / "CANARY_TEST.mp4", output_dir, 5, "jpg", 2.0,
-                                    0.0, 2.0, 1, lambda _seconds: None, threading.Event())
+                                    0.0, 2.0, 1, lambda _seconds: None, threading.Event(),
+                                    destination=destination, workspace=workspace, budget=_ExportBudget(output_dir))
 
     def test_unavailable_frame_counter_is_not_an_unexpected_error(self):
         output_dir = self.root / "CANARY_TEST_frames"
@@ -389,10 +396,8 @@ class EngineEdgeTests(unittest.TestCase):
     def test_unavailable_frame_counter_keeps_the_last_known_count(self):
         output_dir = self.root / "CANARY_TEST_frames"
         output_dir.mkdir()
-        for number in (1, 2):
-            (output_dir / f"frame_{number:06d}.jpg").write_bytes(b"\xff\xd8\xff")
         next_frame = self.run_portion(["frame=2\n", "out_time=00:00:01.000000\n", "progress=continue\n",
-                                       "frame=N/A\n", "progress=end\n"], output_dir)
+                                       "frame=N/A\n", "progress=end\n"], output_dir, images=2)
         self.assertEqual(next_frame, 3)
 
     def test_names_with_consecutive_dots_are_allowed(self):

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Melkyzedec
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Browse and remove exported frames within the main window."""
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ from tkinter import ttk
 from typing import Callable
 
 from frame_engine import FrameCutterError, OperationCancelled, format_os_error, read_preview_frame
+from safe_files import delete_checked_file
 from ui_style import ACCENT, BACKGROUND, BODY, INK, L, M, S, XS, step_heading
 
 
@@ -312,7 +316,8 @@ class ExportGallery(ttk.Frame):
         if self._directory is None or self._directory_stat is None or not os.path.samestat(self._directory_stat, self._directory.lstat()):
             raise OSError("Le dossier d’export a changé.")
         info = path.lstat()
-        if not stat.S_ISREG(info.st_mode):
+        if (not stat.S_ISREG(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
             raise OSError("L’image sélectionnée a été remplacée.")
         return info
 
@@ -350,9 +355,9 @@ class ExportGallery(ttk.Frame):
             self._update_buttons()
             return
         try:
-            if not os.path.samestat(expected, self._image_stat(path)):
-                raise OSError("L’image sélectionnée a changé depuis la confirmation.")
-            path.unlink()
+            if self._directory_stat is None:
+                raise OSError("Le dossier d’export a changé.")
+            delete_checked_file(path, self._directory_stat, expected)
         except OSError as exc:
             detail = format_os_error(exc, "Vérifiez que le fichier n’est pas verrouillé et reste accessible.")
             self._show_notice(f"Suppression impossible. {detail}")

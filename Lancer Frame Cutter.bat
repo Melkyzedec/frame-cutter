@@ -1,4 +1,6 @@
 @echo off
+rem SPDX-FileCopyrightText: 2026 Melkyzedec
+rem SPDX-License-Identifier: AGPL-3.0-only
 setlocal EnableExtensions DisableDelayedExpansion
 rem Ignorer les programmes du dossier courant : reglage place avant toute commande externe.
 set "NoDefaultCurrentDirectoryInExePath=1"
@@ -38,7 +40,7 @@ if errorlevel 1 (
 
 rem 3. Ouvrir Frame Cutter. Cette fenêtre reste ouverte en cas de problème pour que le message puisse être lu.
 echo Frame Cutter s'ouvre. Cette fenêtre se fermera avec l'application.
-"%FC_PYTHON%" "%FC_DIR%app.py"
+"%FC_PYTHON%" -E "%FC_DIR%app.py"
 if errorlevel 1 (
     echo.
     echo Frame Cutter s'est arrêté à cause d'un problème. Le message ci-dessus en donne la cause.

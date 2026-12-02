@@ -80,8 +80,8 @@ Le lanceur équivaut à `py -3 app.py` dans le dossier de Frame Cutter. Si FFmpe
 
 - Les formats lisibles dépendent des codecs inclus dans la compilation FFmpeg choisie.
 - Le nombre d’images est estimé à partir de la durée et de la cadence sélectionnée ; les cadences variables et les horodatages peuvent produire un résultat légèrement différent.
-- Une cadence élevée, une longue vidéo ou le format PNG peut demander beaucoup de temps et d’espace disque. L’estimation affiche un avertissement à partir de 10 000 images.
-- Une annulation ou une erreur conserve les images déjà écrites. Le dernier fichier peut être incomplet si l’arrêt intervient pendant son écriture.
+- Un export est limité à 10 000 images et à 10 Gio pour l’ensemble des passages. L’extraction s’arrête si l’écriture risque d’entamer la réserve de 512 Mio sur le volume de destination.
+- Une annulation ou une erreur conserve les images déjà publiées. Chaque image apparaît dans les résultats après son écriture complète.
 
 ## Vérifier les corrections
 
@@ -95,8 +95,12 @@ Les tests génèrent de courtes vidéos dans `.test-work`, puis nettoient leurs 
 
 Les dépendances et leurs projets d’origine sont listés dans [THIRD-PARTY.md](THIRD-PARTY.md).
 
-Les propositions de modification sont bienvenues. Voir [Contribuer à Frame Cutter](CONTRIBUTING.md).
+Les signalements et les suggestions sont bienvenus. Voir [Contribuer à Frame Cutter](CONTRIBUTING.md).
 
-## Licence
+## Licence / License
 
-Le code de Frame Cutter est sous [licence MIT](LICENSE). Les outils installés séparément conservent leurs [licences respectives](THIRD-PARTY.md).
+**Français** — Frame Cutter est distribué sous licence GNU Affero General Public License v3.0 uniquement (`AGPL-3.0-only`). Une licence commerciale est disponible sur demande pour l’intégration, la modification ou la distribution dans un produit ou service SaaS propriétaire sans publication du code source. [Texte de la licence](LICENSE) · [Contact commercial](https://github.com/Melkyzedec)
+
+**English** — Frame Cutter is licensed under the GNU Affero General Public License v3.0 only (`AGPL-3.0-only`). A commercial license is available upon request for integration, modification, or distribution in a closed-source product or SaaS without publishing the source code. [License text](LICENSE) · [Commercial contact](https://github.com/Melkyzedec)
+
+Les outils installés séparément conservent leurs licences respectives. Separately installed tools retain their own licenses. [Licences tierces / Third-party licenses](THIRD-PARTY.md)
