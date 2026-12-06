@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Melkyzedec
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Local video probing and image extraction backed by FFmpeg."""
 
 from __future__ import annotations
@@ -8,6 +11,7 @@ import logging
 import math
 import os
 import re
+import shutil
 import subprocess
 import threading
 import traceback
@@ -16,12 +20,21 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import Callable, Iterator, Sequence
+from typing import BinaryIO, Callable, Iterator, Sequence
+
+from safe_files import Directory
 
 
 APP_DIR = Path(__file__).resolve().parent
 LOGGER = logging.getLogger("frame_cutter")
 FFMPEG_DIR = APP_DIR / "tools" / "ffmpeg" / "bin"
+MAX_EXPORT_FRAMES = 10_000
+MAX_EXPORT_BYTES = 10 * 1024**3
+EXPORT_FREE_RESERVE = 512 * 1024**2
+_EXPORT_BLOCK_SIZE = 256 * 1024
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_FRAME_LIMIT_MESSAGE = "Cet export dépasse le nombre maximal d’images. Réduisez la durée ou la cadence."
+_DISK_LIMIT_MESSAGE = "Espace disque insuffisant pour conserver la réserve. Choisissez un autre dossier."
 _PREVIEW_DECODE_LOCK = threading.Lock()
 _FFMPEG_LOG_PREFIX_RE = re.compile(r"^\s*\[[^\]]+@\s*(?:0x)?[0-9a-fA-F]+\]")
 _FFMPEG_NOISE_PREFIXES = (
@@ -527,42 +540,60 @@ def extract_frames(
     try:
         source = source.resolve(strict=True)
         destination_parent = destination_parent.resolve(strict=True)
+        if shutil.disk_usage(destination_parent).free <= EXPORT_FREE_RESERVE:
+            raise FrameCutterError(_DISK_LIMIT_MESSAGE)
     except OSError as exc:
         raise FrameCutterError("Impossible d’accéder au fichier vidéo ou au dossier de destination.") from exc
+
+    rate = 1 / interval_seconds if interval_seconds is not None else fps
+    estimated_frames = 0
+    for start, end in portions:
+        estimate = (end - start) * rate
+        if estimate > MAX_EXPORT_FRAMES - estimated_frames:
+            raise FrameCutterError(_FRAME_LIMIT_MESSAGE)
+        estimated_frames += math.ceil(estimate)
 
     output_dir = _available_output_dir(destination_parent, source.stem)
     extension = "jpg" if image_format == "JPEG" else "png"
     total_duration = sum(end - start for start, end in portions)
     elapsed = 0.0
     next_frame = 1
-    for index, (start, end) in enumerate(portions, 1):
-        try:
-            next_frame = _extract_portion(
-                ffmpeg, source, output_dir, fps, extension, duration, start, end, next_frame,
-                lambda seconds, base=elapsed: progress(
-                    min(99.0, (base + seconds) / total_duration * 100)
-                ),
-                cancel_event, interval_seconds=interval_seconds,
-            )
-        except OperationCancelled:
-            if next_frame == 1 and output_dir.is_dir() and not any(output_dir.iterdir()):
-                try:
-                    output_dir.rmdir()
-                except OSError:
-                    pass
-            raise
-        except FrameCutterError as exc:
-            if next_frame == 1 and output_dir.is_dir() and not any(output_dir.iterdir()):
-                try:
-                    output_dir.rmdir()
-                except OSError:
-                    pass
-                if exc.output_dir == output_dir:
-                    exc = FrameCutterError(str(exc), None)
-            if len(portions) == 1:
-                raise exc
-            raise FrameCutterError(f"Passage {index} sur {len(portions)}. {exc}", output_dir) from exc
-        elapsed += end - start
+    budget = _ExportBudget(output_dir)
+    index = 0
+    expected_output = None
+    completed = False
+    try:
+        expected_output = output_dir.lstat()
+        with Directory.open(output_dir, expected=expected_output, writable=True) as destination, \
+                destination.private_child() as workspace:
+            for index, (start, end) in enumerate(portions, 1):
+                next_frame = _extract_portion(
+                    ffmpeg, source, output_dir, fps, extension, duration, start, end, next_frame,
+                    lambda seconds, base=elapsed: progress(
+                        min(99.0, (base + seconds) / total_duration * 100)
+                    ),
+                    cancel_event, interval_seconds=interval_seconds,
+                    destination=destination, workspace=workspace, budget=budget,
+                )
+                elapsed += end - start
+        completed = True
+    except OperationCancelled as exc:
+        raise OperationCancelled(str(exc), output_dir if budget.published else None) from exc
+    except FrameCutterError as exc:
+        prefix = f"Passage {index} sur {len(portions)}. " if index and len(portions) > 1 else ""
+        raise FrameCutterError(f"{prefix}{exc}", output_dir if budget.published else None) from exc
+    except OSError as exc:
+        message = (_DISK_LIMIT_MESSAGE if exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112
+                   else "Impossible d’enregistrer les images dans le dossier de résultat.")
+        raise FrameCutterError(message, output_dir if budget.published else None) from exc
+    finally:
+        # Windows requires the publishing directory to have no open DELETE access.
+        if not completed and budget.published == 0 and expected_output is not None:
+            try:
+                with Directory.open(output_dir, expected=expected_output, removable=True) as destination:
+                    destination.delete()  # The OS refuses to delete a non-empty directory.
+            except OSError:
+                pass
     progress(100.0)
     return output_dir
 
@@ -571,16 +602,14 @@ def _extract_portion(
     ffmpeg: str, source: Path, output_dir: Path, fps: float, extension: str, duration: float,
     start: float, end: float, first_frame: int, progress_seconds: Callable[[float], None],
     cancel_event: threading.Event, *, interval_seconds: float | None = None,
+    destination: Directory, workspace: Directory, budget: _ExportBudget,
 ) -> int:
     if cancel_event.is_set():
         raise OperationCancelled("Extraction annulée. Les images déjà créées sont conservées.", output_dir)
     portion_duration = end - start
-    # FFmpeg interprets percent signs across the whole output pattern.
-    escaped_output_dir = str(output_dir).replace("%", "%%")
-    filename_pattern = f"{escaped_output_dir}{os.sep}frame_%06d.{extension}"
     command = [
         ffmpeg,
-        "-hide_banner", "-loglevel", "error", "-nostdin", "-nostats", "-progress", "pipe:1", "-n",
+        "-hide_banner", "-loglevel", "error", "-nostdin", "-nostats", "-n",
         "-protocol_whitelist", "file", "-format_whitelist", FORMAT_WHITELIST,
     ]
     if start:
@@ -595,41 +624,63 @@ def _extract_portion(
         filters = f"trim=start=0:end={portion_duration:.6f},setpts=PTS-STARTPTS,{filters}"
     command += ["-vf", filters]
     if extension == "jpg":
-        command += ["-c:v", "mjpeg", "-q:v", "2"]
+        command += ["-c:v", "mjpeg", "-q:v", "2", "-f", "mpjpeg"]
     else:
-        command += ["-c:v", "png", "-compression_level", "3"]
-    command += ["-start_number", str(first_frame), "-f", "image2", filename_pattern]
+        command += ["-c:v", "png", "-compression_level", "3", "-f", "image2pipe"]
+    # One extra packet lets the consumer distinguish an exact fit from an overflow.
+    command += ["-frames:v", str(MAX_EXPORT_FRAMES - first_frame + 2), "pipe:1"]
 
     stderr_lines: deque[str] = deque(maxlen=80)
+    process_started = False
+    frame_count = 0
+    seconds_per_frame = interval_seconds if interval_seconds is not None else 1 / fps
     try:
-        with _video_process(command, cancel_event) as process:
+        with _video_process(command, cancel_event, binary_output=True) as process:
+            process_started = True
             def drain_stderr() -> None:
                 if process.stderr is None:
                     return
                 for line in process.stderr:
-                    stderr_lines.append(line.rstrip())
+                    stderr_lines.append(line.decode("utf-8", errors="replace").rstrip())
 
             stderr_thread = threading.Thread(target=drain_stderr)
             stderr_thread.start()
-            current: dict[str, str] = {}
-            frame_count = 0
-            if process.stdout is None:
-                raise FrameCutterError("Flux ffmpeg indisponible.")
-            for line in process.stdout:
-                key, sep, value = line.strip().partition("=")
-                if not sep:
-                    continue
-                current[key] = value
-                if key == "progress":
-                    progress_seconds(min(portion_duration, _progress_seconds(current)))
-                    frame_value = current.get("frame", "")
-                    # FFmpeg may report "N/A" before the first frame: keep the last known count.
-                    if frame_value.isascii() and frame_value.isdecimal():
-                        frame_count = int(frame_value)
-                    current.clear()
-            return_code = process.wait()
-            stderr_thread.join()
+            try:
+                if process.stdout is None:
+                    raise FrameCutterError("Impossible de lire les images produites.", output_dir)
+                for blocks in _image_stream(process.stdout, extension):
+                    if cancel_event.is_set():
+                        break
+                    if budget.published >= MAX_EXPORT_FRAMES:
+                        raise FrameCutterError(_FRAME_LIMIT_MESSAGE, output_dir)
+                    name = f"frame_{first_frame + frame_count:06d}.{extension}"
+                    with workspace.staging() as (output, publish):
+                        for block in blocks:
+                            if cancel_event.is_set():
+                                raise OperationCancelled("Extraction annulée. Les images déjà créées sont conservées.")
+                            budget.write(destination, output, block)
+                        if cancel_event.is_set():
+                            raise OperationCancelled("Extraction annulée. Les images déjà créées sont conservées.")
+                        publish(destination, name)
+                        budget.published += 1
+                    frame_count += 1
+                    progress_seconds(min(portion_duration, frame_count * seconds_per_frame))
+                return_code = process.wait()
+            except BaseException:
+                process.kill()
+                raise
+            finally:
+                # Drain the diagnostics before _video_process closes the pipe.
+                stderr_thread.join()
+    except EOFError as exc:
+        if cancel_event.is_set():
+            raise OperationCancelled("Extraction annulée. Les images déjà créées sont conservées.", output_dir) from exc
+        raise FrameCutterError("L’extraction a produit une image incomplète.", output_dir) from exc
+    except FileExistsError as exc:
+        raise FrameCutterError("Une image du même nom existe déjà dans le dossier de résultat.", output_dir) from exc
     except OSError as exc:
+        if process_started:
+            raise
         raise FrameCutterError("Impossible de lancer le composant vidéo pour l’extraction. "
                                "Réinstallez-le, puis réessayez.", output_dir) from exc
 
@@ -641,17 +692,78 @@ def _extract_portion(
         if frame_count == 0 and "could not open encoder before eof" in lowered and "received no packets" in lowered:
             raise FrameCutterError("Aucune image exportée. Ajustez la portion ou le rythme.", output_dir)
         raise FrameCutterError(_classify_ffmpeg_error(detail, context="extract"), output_dir)
-    if frame_count == 0 or not (output_dir / f"frame_{first_frame + frame_count - 1:06d}.{extension}").is_file():
+    if frame_count == 0:
         raise FrameCutterError("Aucune image exportée. Ajustez la portion ou le rythme.", output_dir)
     return first_frame + frame_count
 
 
-def _progress_seconds(progress_data: dict[str, str]) -> float:
-    value = progress_data.get("out_time")
-    if not value:
-        return 0.0
-    match = re.fullmatch(r"(\d+):(\d+):(\d+(?:\.\d+)?)", value)
-    if not match:
-        return 0.0
-    hours, minutes, seconds = match.groups()
-    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+@dataclass
+class _ExportBudget:
+    output_dir: Path
+    written: int = 0
+    published: int = 0
+
+    def write(self, directory: Directory, output: BinaryIO, block: bytes) -> None:
+        if self.written + len(block) > MAX_EXPORT_BYTES:
+            raise FrameCutterError("Cet export dépasse le volume maximal de données.", self.output_dir)
+        free_bytes, allocation_unit = directory.available_space()
+        # Allow for rounding and an extra allocation unit for filesystem metadata.
+        required = ((len(block) + allocation_unit - 1) // allocation_unit + 1) * allocation_unit
+        if free_bytes < EXPORT_FREE_RESERVE + required:
+            raise FrameCutterError(_DISK_LIMIT_MESSAGE, self.output_dir)
+        output.write(block)
+        output.flush()
+        self.written += len(block)
+
+
+def _read_image_blocks(stream: BinaryIO, size: int) -> Iterator[bytes]:
+    while size:
+        block = stream.read(min(size, _EXPORT_BLOCK_SIZE))
+        if not block:
+            raise EOFError
+        yield block
+        size -= len(block)
+
+
+def _png_blocks(stream: BinaryIO) -> Iterator[bytes]:
+    yield _PNG_SIGNATURE
+    while True:
+        header = stream.read(8)
+        if len(header) != 8:
+            raise EOFError
+        length = int.from_bytes(header[:4], "big")
+        kind = header[4:]
+        if length >= 2**31 or (kind == b"IEND" and length):
+            raise EOFError
+        yield header
+        yield from _read_image_blocks(stream, length + 4)  # Payload and CRC.
+        if kind == b"IEND":
+            return
+
+
+def _image_stream(stream: BinaryIO, extension: str) -> Iterator[Iterator[bytes]]:
+    if extension == "png":
+        while signature := stream.read(len(_PNG_SIGNATURE)):
+            if signature != _PNG_SIGNATURE:
+                raise EOFError
+            yield _png_blocks(stream)
+        return
+    # The mpjpeg muxer prefixes each encoded JPEG with its byte length.
+    boundary = b"--ffmpeg\r\n"
+    separator = stream.readline(128)
+    while separator:
+        if separator != boundary:
+            raise EOFError
+        content_type = stream.readline(128)
+        if not content_type:
+            return  # The muxer leaves a final boundary after the last image.
+        if content_type.lower() != b"content-type: image/jpeg\r\n":
+            raise EOFError
+        header = stream.readline(128)
+        match = re.fullmatch(rb"content-length: ([1-9][0-9]{0,9})\r\n", header.lower())
+        if match is None or stream.readline(128) != b"\r\n":
+            raise EOFError
+        yield _read_image_blocks(stream, int(match[1]))
+        if stream.readline(128) != b"\r\n":
+            raise EOFError
+        separator = stream.readline(128)

@@ -20,6 +20,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 from unittest.mock import patch
 
+import safe_files
 import video_import
 from export_gallery import ExportGallery
 from frame_engine import (
@@ -115,17 +116,17 @@ class LockedImportCleanupTests(unittest.TestCase):
         return folder
 
     def locked_unlink(self, failures):
-        real_unlink = os.unlink
+        real_unlink = safe_files.Directory.remove
         attempts = []
 
-        def unlink(path, *args, **kwargs):
-            if Path(os.fsdecode(path)).name == self.LOCKED:
-                attempts.append(path)
+        def unlink(directory, name, *args, **kwargs):
+            if name == self.LOCKED:
+                attempts.append(name)
                 if len(attempts) <= failures:
                     raise PermissionError(errno.EACCES, "CANARY_TEST verrou")
-            return real_unlink(path, *args, **kwargs)
+            return real_unlink(directory, name, *args, **kwargs)
 
-        return patch("os.unlink", side_effect=unlink), attempts
+        return patch.object(safe_files.Directory, "remove", autospec=True, side_effect=unlink), attempts
 
     def test_a_locked_folder_keeps_its_marker_and_is_cleaned_at_the_next_start(self):
         folder = self.filled_import()
@@ -160,14 +161,14 @@ class LockedImportCleanupTests(unittest.TestCase):
 
     def test_the_marker_is_restored_when_the_empty_folder_cannot_be_removed(self):
         folder = self.filled_import()
-        real_rmdir = os.rmdir
+        real_rmdir = safe_files.Directory.delete
 
-        def rmdir(path, *args, **kwargs):
-            if Path(os.fsdecode(path)) == folder:
+        def rmdir(directory):
+            if getattr(directory, "name", folder.name) == folder.name:
                 raise PermissionError(errno.EACCES, "CANARY_TEST dossier occupé")
-            return real_rmdir(path, *args, **kwargs)
+            return real_rmdir(directory)
 
-        with patch("os.rmdir", side_effect=rmdir):
+        with patch.object(safe_files.Directory, "delete", autospec=True, side_effect=rmdir):
             remove_import_folder(folder)
         self.assertEqual([p.name for p in folder.iterdir()], [IMPORT_MARKER])
         clean_abandoned_imports()
@@ -192,7 +193,8 @@ class DurableCopyTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def locked_unlink(self):
-        return patch.object(Path, "unlink", side_effect=PermissionError(errno.EACCES, "CANARY_TEST verrou"))
+        owner, method = (safe_files, "_delete") if os.name == "nt" else (safe_files.Directory, "remove")
+        return patch.object(owner, method, side_effect=PermissionError(errno.EACCES, "CANARY_TEST verrou"))
 
     def test_a_locked_staging_file_never_hides_the_cancellation(self):
         cancel = threading.Event()
@@ -458,17 +460,17 @@ if os.name == "nt":
             (self.root / "CANARY_TEST_import").mkdir()
             source = self.root / "CANARY_TEST_import" / "CANARY_TEST_video.mp4"
             source.write_bytes(b"CANARY_TEST_video")
-            real_rename = Path.rename
+            real_rename = safe_files._rename
             attempts = []
 
-            def rename(path, target):
+            def rename(handle, parent, target):
                 attempts.append(target)
                 if len(attempts) <= failures:
                     raise PermissionError(errno.EACCES, "CANARY_TEST antivirus")
-                return real_rename(path, target)
+                return real_rename(handle, parent, target)
 
             with patch("video_import.MIN_FREE_BYTES", 0), \
-                    patch.object(Path, "rename", autospec=True, side_effect=rename):
+                    patch.object(safe_files, "_rename", side_effect=rename):
                 try:
                     return save_video_copy(source, destination, threading.Event()), destination, attempts
                 except FrameCutterError as exc:

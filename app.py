@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Melkyzedec
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """A small Windows desktop interface for extracting video frames locally."""
 
 from __future__ import annotations

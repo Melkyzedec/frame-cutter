@@ -1058,8 +1058,10 @@ class ReleaseHardeningTests(unittest.TestCase):
             def fake_process(stderr_text):
                 class Process:
                     returncode = 1
-                    stdout = iter(())
-                    stderr = iter(stderr_text.splitlines(keepends=True))
+
+                    def __init__(self):
+                        self.stdout = BytesIO()
+                        self.stderr = BytesIO(stderr_text.encode("utf-8"))
 
                     def communicate(self, timeout=None):
                         return "", stderr_text

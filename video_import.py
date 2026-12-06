@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Melkyzedec
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Download one video into a directory owned by the current import."""
 
 from __future__ import annotations
@@ -9,7 +12,6 @@ import os
 import re
 import shutil
 import socket
-import stat
 import subprocess
 import sys
 import threading
@@ -28,6 +30,7 @@ from uuid import uuid4
 from frame_engine import (
     APP_DIR, FrameCutterError, OperationCancelled, find_executable, kill_on_close_job, require_ffmpeg,
 )
+from safe_files import Directory
 
 
 IMPORT_TOOLS = APP_DIR / "tools" / "link-import"
@@ -99,87 +102,57 @@ def _lock_marker(marker: BinaryIO) -> None:
         fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-def _regular_temp_folder(folder: Path) -> bool:
+def _delete_import_folder(folder: Path, expected: os.stat_result | None = None) -> None:
+    """Keep the directory and locked marker open throughout cleanup."""
     if folder.parent != Path(gettempdir()).resolve() or not IMPORT_FOLDER.fullmatch(folder.name):
-        return False
-    try:
-        info = folder.lstat()
-        reparse_point = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-        return stat.S_ISDIR(info.st_mode) and not reparse_point and folder.resolve() == folder
-    except OSError:
-        return False
-
-
-def _remove_entry(entry: os.DirEntry) -> None:
-    info = entry.stat(follow_symlinks=False)
-    if not stat.S_ISDIR(info.st_mode):
-        os.unlink(entry.path)
-    elif getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-        # A junction: remove the link itself, never what it points to.
-        os.rmdir(entry.path)
-    else:
-        shutil.rmtree(entry.path)
-
-
-def _delete_import_folder(folder: Path) -> None:
-    """Delete an import folder, its marker last: a locked folder stays recognisable at the next start."""
-    for delay in (*LOCK_RETRY_DELAYS[:3], None):
-        locked = False
-        try:
-            with os.scandir(folder) as entries:
-                others = [entry for entry in entries if entry.name != IMPORT_MARKER]
-        except OSError:
-            return
-        for entry in others:
-            try:
-                _remove_entry(entry)
-            except FileNotFoundError:
-                continue
-            except OSError:
-                locked = True
-        if not locked:
-            break
-        if delay is None:
-            return
-        time.sleep(delay)
-    marker = folder / IMPORT_MARKER
-    try:
-        marker.unlink(missing_ok=True)
-    except OSError:
         return
-    try:
-        folder.rmdir()
-    except OSError:
+    with Directory.open(folder, removable=True, writable=True) as directory:
+        with directory.marker(IMPORT_MARKER, expected=expected) as (marker, delete_marker):
+            _lock_marker(marker)
+            if marker.read(len(IMPORT_MARKER_CONTENT) + 1) != IMPORT_MARKER_CONTENT:
+                return
+            for delay in (*LOCK_RETRY_DELAYS[:3], None):
+                locked = False
+                for name in list(directory.names()):
+                    if name == IMPORT_MARKER:
+                        continue
+                    try:
+                        directory.remove(name, recursive=True)
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        locked = True
+                if not locked:
+                    break
+                if delay is None:
+                    return
+                time.sleep(delay)
+            delete_marker()
         try:
-            marker.write_bytes(IMPORT_MARKER_CONTENT)
+            directory.delete()
         except OSError:
-            pass
+            # Keep the folder recognizable at the next start. A late file may have appeared.
+            directory.restore_marker(IMPORT_MARKER, IMPORT_MARKER_CONTENT)
 
 
 def remove_import_folder(folder: Path) -> None:
     marker = _active_imports.pop(folder, None)
     if marker is not None:
-        marker.close()
-        if _regular_temp_folder(folder):
-            _delete_import_folder(folder)
+        try:
+            with marker:
+                expected = os.fstat(marker.fileno())
+            _delete_import_folder(folder, expected)
+        except OSError:
+            pass
 
 
 def clean_abandoned_imports() -> None:
     try:
         for folder in Path(gettempdir()).resolve().glob("frame-cutter-v2-*"):
-            if folder in _active_imports or not _regular_temp_folder(folder):
+            if folder in _active_imports:
                 continue
-            marker_path = folder / IMPORT_MARKER
             try:
-                info = marker_path.lstat()
-                if (not stat.S_ISREG(info.st_mode) or info.st_size != len(IMPORT_MARKER_CONTENT)
-                        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                    continue
-                with marker_path.open("r+b", buffering=0) as marker:
-                    _lock_marker(marker)
-                    abandoned = marker.read(len(IMPORT_MARKER_CONTENT)) == IMPORT_MARKER_CONTENT
-                if abandoned and _regular_temp_folder(folder):
-                    _delete_import_folder(folder)
+                _delete_import_folder(folder)
             except OSError:
                 continue
     except OSError:
@@ -517,6 +490,7 @@ def _platform_downloader(youtube: bool) -> tuple[list[str], dict[str, str]]:
         raise FrameCutterError("L’import YouTube et Instagram nécessite Python 3.11 ou plus récent. "
                                "Installez une version récente de Python, puis relancez Frame Cutter.")
     env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
     if getattr(sys, "frozen", False):
         downloader = IMPORT_TOOLS / "yt-dlp.exe"
         if not downloader.is_file():
@@ -696,32 +670,6 @@ def download_video(
     return path
 
 
-def _publish_copy(staging: Path, target: Path, cancel: threading.Event, deadline: float) -> None:
-    """Give the finished copy its final name without ever replacing an existing file."""
-    if os.name != "nt":
-        os.link(staging, target)
-        staging.unlink()
-        return
-    for delay in (*LOCK_RETRY_DELAYS, None):
-        try:
-            staging.rename(target)
-            return
-        except PermissionError:
-            # An antivirus may hold the file that was just written.
-            if delay is None:
-                raise
-            time.sleep(delay)
-            _check_interrupt(cancel, deadline)
-
-
-def _discard_staging(staging: Path) -> None:
-    try:
-        staging.unlink(missing_ok=True)
-    except OSError:
-        # The original error matters more than a partial file that is still locked.
-        pass
-
-
 def save_video_copy(source: Path, destination: Path, cancel: threading.Event) -> Path:
     """Write a durable copy of a validated video without exposing partial files."""
     deadline = time.monotonic() + IMPORT_TIMEOUT
@@ -743,26 +691,10 @@ def save_video_copy(source: Path, destination: Path, cancel: threading.Event) ->
     except OSError:
         raise FrameCutterError("Impossible d’accéder au fichier ou au dossier d’enregistrement.") from None
 
-    staging = None
-    output = None
-    for _ in range(10):
-        candidate = destination / f".frame-cutter-{uuid4().hex}.part"
-        try:
-            output = candidate.open("xb")
-        except FileExistsError:
-            continue
-        except OSError as exc:
-            if exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112:
-                raise FrameCutterError("Espace disque insuffisant pour enregistrer la vidéo.") from None
-            raise FrameCutterError("Impossible de créer le fichier dans le dossier choisi.") from None
-        staging = candidate
-        break
-    if staging is None or output is None:
-        raise FrameCutterError("Impossible de créer un fichier temporaire dans le dossier choisi.")
-
     try:
-        copied = 0
-        with output, source.open("rb") as video:
+        with Directory.open(destination, writable=True) as directory, directory.staging() as (output, publish), \
+                source.open("rb") as video:
+            copied = 0
             while True:
                 _check_interrupt(cancel, deadline)
                 block = video.read(256 * 1024)
@@ -772,28 +704,26 @@ def save_video_copy(source: Path, destination: Path, cancel: threading.Event) ->
                 copied += len(block)
             output.flush()
             os.fsync(output.fileno())
-        if copied != size:
-            raise FrameCutterError("La copie enregistrée est incomplète.")
-        _check_interrupt(cancel, deadline)
-
-        for number in range(10_000):
-            suffix = "" if number == 0 else f" ({number + 1})"
-            target = destination / f"{source.stem}{suffix}{source.suffix}"
-            try:
-                _publish_copy(staging, target, cancel, deadline)
-            except FileExistsError:
-                continue
-            staging = None
-            return target
-        raise FrameCutterError("Impossible de trouver un nom de fichier disponible dans ce dossier.")
-    except OperationCancelled:
-        _discard_staging(staging)
-        raise
-    except FrameCutterError:
-        _discard_staging(staging)
-        raise
+            if copied != size:
+                raise FrameCutterError("La copie enregistrée est incomplète.")
+            _check_interrupt(cancel, deadline)
+            for number in range(10_000):
+                suffix = "" if number == 0 else f" ({number + 1})"
+                target = destination / f"{source.stem}{suffix}{source.suffix}"
+                try:
+                    for delay in (*LOCK_RETRY_DELAYS, None):
+                        try:
+                            publish(directory, target.name)
+                            return target
+                        except PermissionError:
+                            if delay is None:
+                                raise
+                            time.sleep(delay)
+                            _check_interrupt(cancel, deadline)
+                except FileExistsError:
+                    continue
+            raise FrameCutterError("Impossible de trouver un nom de fichier disponible dans ce dossier.")
     except OSError as exc:
-        _discard_staging(staging)
         if exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112:
             raise FrameCutterError("Espace disque insuffisant pour enregistrer la vidéo.") from None
         raise FrameCutterError("Impossible de copier la vidéo dans le dossier choisi.") from None
