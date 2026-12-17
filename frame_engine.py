@@ -268,19 +268,28 @@ def _create_kill_job(process_handle: int) -> Callable[[], None] | None:
 
 
 @contextmanager
-def kill_on_close_job(process: subprocess.Popen) -> Iterator[None]:
+def kill_on_close_job(process: subprocess.Popen) -> Iterator[Callable[[], None]]:
     """On Windows, leave no child process behind, even if the application itself is stopped.
 
     Windows closes the job handle when this process ends, which kills the attached process and
-    everything it started. If the job is refused, the work goes on with the usual process kill.
+    everything it started. The yielded callback can also close the job early, exactly once.
+    If the job is refused, the work goes on with the usual process kill.
     """
     handle = getattr(process, "_handle", None) if os.name == "nt" else None
     close = _create_kill_job(int(handle)) if isinstance(handle, int) else None
+    lock = threading.Lock()
+
+    def close_job() -> None:
+        nonlocal close
+        with lock:
+            if close is not None:
+                callback, close = close, None
+                callback()
+
     try:
-        yield
+        yield close_job
     finally:
-        if close is not None:
-            close()
+        close_job()
 
 
 @contextmanager
@@ -293,7 +302,7 @@ def _video_process(
         text=not binary_output, encoding=None if binary_output else "utf-8",
         errors=None if binary_output else "replace", bufsize=-1 if binary_output else 1,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), shell=False,
-    ) as process, kill_on_close_job(process):
+    ) as process, kill_on_close_job(process) as close_job:
         finished = threading.Event()
         watcher = None
         if cancel_event is not None:
@@ -301,7 +310,11 @@ def _video_process(
                 # Progress and metadata reads can block while the child is silent.
                 while not finished.wait(0.05):
                     if cancel_event.is_set():
-                        process.kill()
+                        # A launcher can exit while its FFmpeg child still holds the pipes.
+                        # Close the job here, before the worker can reach the context exit.
+                        close_job()
+                        if process.poll() is None:
+                            process.kill()
                         return
 
             watcher = threading.Thread(target=stop_on_cancel)
