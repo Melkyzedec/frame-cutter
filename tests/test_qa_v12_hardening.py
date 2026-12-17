@@ -18,7 +18,8 @@ import unittest
 import venv
 from http.client import HTTPConnection
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import safe_files
 import video_import
@@ -354,6 +355,29 @@ class RepositoryAttributesTests(unittest.TestCase):
         self.assertLess(lines.index(["*", "text=auto", "eol=lf"]), lines.index(["*.bat", "text", "eol=crlf"]))
 
 
+class VideoCancellationLifecycleTests(unittest.TestCase):
+    def test_cancellation_closes_the_job_before_the_pipe_reader_can_finish(self):
+        cancel = threading.Event()
+        pipes_closed = threading.Event()
+        close_calls = []
+        process = Mock(_handle=1234)
+        process.poll.return_value = None
+
+        def close_job():
+            close_calls.append(1)
+            pipes_closed.set()
+
+        with patch("frame_engine.os", SimpleNamespace(name="nt")), \
+                patch("frame_engine.subprocess.Popen") as popen, \
+                patch("frame_engine._create_kill_job", return_value=close_job):
+            popen.return_value.__enter__.return_value = process
+            with _video_process(["example-ffmpeg"], cancel):
+                cancel.set()
+                # A child which inherited stdout/stderr keeps the reader inside this scope until the job closes.
+                self.assertTrue(pipes_closed.wait(2), "Job fermé seulement après la sortie du lecteur.")
+            self.assertEqual(close_calls, [1])
+
+
 # --- Vérifications propres à Windows (le projet et son intégration continue sont sous Windows) --------
 
 if os.name == "nt":
@@ -386,6 +410,31 @@ if os.name == "nt":
     )
 
     class OrphanProcessTests(unittest.TestCase):
+        def test_cancelling_a_launcher_releases_inherited_output_pipes(self):
+            cancel = threading.Event()
+            launcher = (
+                "import subprocess, sys, time; time.sleep(0.5); "
+                "child = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(30)'], "
+                "stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr); "
+                "print(child.pid, flush=True); time.sleep(30)"
+            )
+            # Bound even the initial read if the fixture fails to start the child.
+            watchdog = threading.Timer(5, cancel.set)
+            watchdog.start()
+            child_pid = None
+            try:
+                with _video_process([sys.executable, "-I", "-c", launcher], cancel) as process:
+                    child_pid = int(process.stdout.readline())
+                    cancel.set()
+                    process.communicate(timeout=3)
+                self.assert_ended(child_pid)
+            finally:
+                watchdog.cancel()
+                watchdog.join()
+                if child_pid is not None and not _process_ended(child_pid, timeout_ms=100):
+                    os.kill(child_pid, 9)
+                    _process_ended(child_pid)
+
         def setUp(self):
             temp = tempfile.TemporaryDirectory()
             self.addCleanup(temp.cleanup)
