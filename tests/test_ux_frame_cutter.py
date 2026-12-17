@@ -535,6 +535,12 @@ class FrameRateTests(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertEqual(format_frame_rate(raw), shown)
 
+    def test_slow_source_frame_rate_is_not_displayed_as_zero(self):
+        for raw in ("1/300", "1/1000"):
+            with self.subTest(raw=raw):
+                self.assertEqual(format_frame_rate(raw), "< 0,01 image/s")
+        self.assertEqual(format_frame_rate("1/100"), "0,01 images/s")
+
     def test_unknown_frame_rates_are_hidden(self):
         for raw in (None, "", "0/0", "N/A", "1/0", "-25/1", "abc", "1e999", "nan"):
             with self.subTest(raw=raw):
