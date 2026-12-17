@@ -444,6 +444,8 @@ def format_frame_rate(rate: str | None) -> str | None:
         return None
     if not 0 < value <= 10_000:
         return None
+    if value < Fraction(1, 100):
+        return "< 0,01 image/s"
     number = f"{float(value):.2f}".rstrip("0").rstrip(".").replace(".", ",")
     return f"{number} images/s"
 
